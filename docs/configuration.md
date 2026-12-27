@@ -24,6 +24,8 @@ Under the plugin in Orca's Settings:
 | Export interval | 15 seconds | How often queued logs, spans and a metrics snapshot are sent (5 to 300). |
 | Only these projects, Leave out projects | empty | Comma-separated globs of projects to export, or never to export; see [Privacy](privacy.md). |
 | Project names; Branch and workspace names | Send as they are | `Hash` or `Leave out`; see [Privacy](privacy.md). |
+| Poll the Orca CLI for bots and automations | off | Runs Orca's own CLI on a timer to learn which bot each workspace is under and how automation runs end, which Orca's plugin API does not offer yet. It adds `orca.bot` to agents' signals and the bot and automation metrics; see [Bots and automations](signals.md#bots-and-automations) for what it reads and its limits. |
+| CLI polling interval | 60 seconds | How often the CLI is read when polling is on (30 to 3600). Each cycle starts the CLI four times or more; a cycle still running when the next is due is skipped. |
 
 Every signal carries the resource attributes `service.name=orca`, `service.version`, `host.name`, `service.instance.id` (the host name too, so Prometheus tells two Orca hosts apart) and `user.name` (the operating system user Orca runs as), plus the ones you set, which win.
 

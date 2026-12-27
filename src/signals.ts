@@ -7,7 +7,8 @@ import type { HistogramPoint, Metric, Point } from './otlp'
 /** The attributes every workspace-scoped log and span carries. */
 export const WORKSPACE_ATTRIBUTES = ['orca.project', 'orca.workspace', 'orca.workspace.kind', 'vcs.ref.head.name'] as const
 
-const AGENT_ATTRIBUTES = [...WORKSPACE_ATTRIBUTES, 'session.id', 'orca.pane.key', 'orca.agent.name'] as const
+/** `orca.bot` is the bot a workspace is under; only the opt-in CLI polling knows it. */
+const AGENT_ATTRIBUTES = [...WORKSPACE_ATTRIBUTES, 'session.id', 'orca.pane.key', 'orca.agent.name', 'orca.bot'] as const
 
 export type MetricSpec = {
   name: string
@@ -39,14 +40,14 @@ export const METRICS = {
     kind: 'gauge',
     unit: '',
     description: 'Always 1: ties an agent session id (Claude Code session.id) to its workspace, project and branch.',
-    attributes: ['session.id', 'orca.agent.name', ...WORKSPACE_ATTRIBUTES]
+    attributes: ['session.id', 'orca.agent.name', ...WORKSPACE_ATTRIBUTES, 'orca.bot']
   },
   tasks: {
     name: 'orca.agent.tasks',
     kind: 'sum',
     unit: '{task}',
     description: 'Agent tasks finished, by project, agent and outcome.',
-    attributes: ['orca.project', 'orca.agent.name', 'orca.agent.outcome']
+    attributes: ['orca.project', 'orca.agent.name', 'orca.agent.outcome', 'orca.bot']
   },
   taskDuration: {
     name: 'orca.agent.task.duration',
@@ -86,6 +87,42 @@ export const METRICS = {
       "Seconds a workspace was focused in Orca while its terminals were in use (output in the last 5 minutes, an agent's included), by project and kind.",
     attributes: ['orca.project', 'orca.workspace.kind']
   },
+  bots: {
+    name: 'orca.bot.count',
+    kind: 'gauge',
+    unit: '{bot}',
+    description: 'Bots Orca lists, active or paused. Needs CLI polling.',
+    attributes: ['orca.bot.state']
+  },
+  automations: {
+    name: 'orca.automation.count',
+    kind: 'gauge',
+    unit: '{automation}',
+    description: 'Automations Orca lists, enabled or disabled, by the bot they run as. Needs CLI polling.',
+    attributes: ['orca.bot', 'orca.automation.state']
+  },
+  automationRuns: {
+    name: 'orca.automation.runs',
+    kind: 'sum',
+    unit: '{run}',
+    description: 'Automation runs that reached a final status, by bot, trigger, status and error code. Needs CLI polling.',
+    attributes: ['orca.bot', 'orca.automation.trigger', 'orca.automation.run.status', 'error.type']
+  },
+  automationStartDelay: {
+    name: 'orca.automation.run.start.delay',
+    kind: 'histogram',
+    unit: 's',
+    description: 'How long after its scheduled time a scheduled automation run was handed to its agent, by bot. Needs CLI polling.',
+    attributes: ['orca.bot'],
+    bounds: [1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600]
+  },
+  automationWaiting: {
+    name: 'orca.automation.run.waiting',
+    kind: 'gauge',
+    unit: '{run}',
+    description: 'Automation runs waiting now, by bot and what they wait on. Needs CLI polling.',
+    attributes: ['orca.bot', 'orca.automation.wait.reason']
+  },
   exporterUp: {
     name: 'orca.exporter.up',
     kind: 'gauge',
@@ -99,6 +136,13 @@ export const METRICS = {
     unit: '{record}',
     description: 'Logs and spans dropped because the queue was full or the receiver refused them.',
     attributes: []
+  },
+  cliFailures: {
+    name: 'orca.exporter.cli.failures',
+    kind: 'sum',
+    unit: '{failure}',
+    description: 'Reads of the Orca CLI that failed or returned something unexpected, by command. Needs CLI polling.',
+    attributes: ['orca.cli.command', 'orca.cli.failure']
   }
 } as const satisfies Record<string, MetricSpec>
 
@@ -131,7 +175,21 @@ export const VALUES = {
   'orca.agent.previous_state': ['working', 'needs_input', 'done'],
   'orca.agent.outcome': ['success', 'failure', 'cancellation', 'superseded', 'interruption', 'unconfirmed', 'unknown', 'abandoned'],
   'orca.workspace.kind': ['worktree', 'folder', 'bot'],
-  'orca.workspace.event': ['created', 'removed']
+  'orca.workspace.event': ['created', 'removed'],
+  'orca.bot.state': ['active', 'paused'],
+  'orca.automation.state': ['enabled', 'disabled'],
+  'orca.automation.trigger': ['scheduled', 'manual', 'event'],
+  'orca.automation.run.status': [
+    'completed',
+    'dispatch_failed',
+    'skipped_precheck',
+    'skipped_missed',
+    'skipped_unavailable',
+    'skipped_needs_interactive_auth'
+  ],
+  'orca.automation.wait.reason': ['permission', 'question', 'quiet'],
+  'orca.cli.command': ['worktree ps', 'bot list', 'automations list', 'automations runs'],
+  'orca.cli.failure': ['call', 'parse']
 } as const satisfies Record<string, readonly string[]>
 
 /** The attributes sent as integers; every other attribute is a string. */

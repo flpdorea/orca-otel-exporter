@@ -53,7 +53,7 @@ function group(state: AgentState): string {
   return needsInput(state) ? 'needs_input' : state
 }
 
-class Counter {
+export class Counter {
   private values = new Map<string, { attributes: Attributes; value: number }>()
   add(attributes: Attributes, value = 1): void {
     const key = JSON.stringify(attributes)
@@ -66,7 +66,7 @@ class Counter {
   }
 }
 
-class Histogram {
+export class Histogram {
   private values = new Map<string, { attributes: Attributes; counts: number[]; sum: number; count: number }>()
   constructor(readonly bounds: number[]) {}
   record(attributes: Attributes, value: number): void {
@@ -98,6 +98,11 @@ function workspaceAttributes(info: WorkspaceInfo): Attributes {
     'orca.workspace.kind': info.kind,
     'vcs.ref.head.name': info.branch
   }
+}
+
+/** The bot an agent's workspace is under; no attribute at all when it is under none or unknown. */
+function botAttribute(info: WorkspaceInfo): Attributes {
+  return info.bot ? { 'orca.bot': info.bot } : {}
 }
 
 export class Tracker {
@@ -160,7 +165,8 @@ export class Tracker {
       ...workspaceAttributes(info),
       'session.id': agent.sessionId,
       'orca.pane.key': agent.paneKey,
-      'orca.agent.name': agent.name
+      'orca.agent.name': agent.name,
+      ...botAttribute(info)
     }
     const outcome = event.mainAgent?.outcome ?? null
     const log: LogRecord = {
@@ -205,7 +211,7 @@ export class Tracker {
     agent.task = undefined
     const info = this.describe(...agent.workspaceIds)
     if (info.excluded) return undefined
-    this.tasks.add({ 'orca.project': info.project, 'orca.agent.name': agent.name, 'orca.agent.outcome': outcome })
+    this.tasks.add({ 'orca.project': info.project, 'orca.agent.name': agent.name, 'orca.agent.outcome': outcome, ...botAttribute(info) })
     // The duration is the lead agent's turn; the span runs on while its background work does.
     const leadEnd = task.leadDoneMs ?? at
     this.durations.record(
@@ -225,6 +231,7 @@ export class Tracker {
         'session.id': agent.sessionId,
         'orca.pane.key': agent.paneKey,
         'orca.agent.name': agent.name,
+        ...botAttribute(info),
         'orca.agent.outcome': outcome,
         // Whole seconds, so the attribute is always an integer for typed backends.
         'orca.agent.needs_input.duration': Math.round(task.needsInputMs / 1000),
@@ -259,7 +266,8 @@ export class Tracker {
           ...workspaceAttributes(info),
           'session.id': agent.sessionId,
           'orca.pane.key': agent.paneKey,
-          'orca.agent.name': agent.name
+          'orca.agent.name': agent.name,
+          ...botAttribute(info)
         }
       })
     }
@@ -324,7 +332,7 @@ export class Tracker {
       if (agent.sessionId && nowMs - agent.lastSeenMs <= FORGET_DONE_MS) {
         sessions.push({
           value: 1,
-          attributes: { 'session.id': agent.sessionId, 'orca.agent.name': agent.name, ...workspaceAttributes(info) }
+          attributes: { 'session.id': agent.sessionId, 'orca.agent.name': agent.name, ...workspaceAttributes(info), ...botAttribute(info) }
         })
       }
     }

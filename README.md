@@ -8,6 +8,7 @@ An [Orca](https://github.com/stablyai/orca) plugin that tells your monitoring wh
 - **Plain OpenTelemetry.** Metrics, logs and traces over OTLP/HTTP, to an OpenTelemetry Collector, Grafana Cloud or any other OTLP receiver.
 - **Ready to look at.** A Grafana dashboard, six Prometheus alert rules (failure spikes, slower tasks, crashed agents, a silent exporter and more), and a Docker Compose stack that runs it all with one command.
 - **Cost per project.** Orca's session ids are Claude Code's, so Claude Code's cost and token metrics break down by project, workspace and branch.
+- **Bots and automations, if you ask.** Turn on polling of Orca's CLI and agents carry the bot they work for, so cost breaks down by bot, and automation runs are counted by bot, trigger and outcome.
 - **Private when you need it.** Leave projects out by name or folder, or hash names before they leave the machine.
 - **Tells you when it breaks.** An item in Orca's status bar shows whether exports get through; a notification follows 5 minutes of failures.
 - **No dependencies.** The OTLP encoding is written by hand, so the plugin ships only its own code.
@@ -110,9 +111,9 @@ Already running Prometheus, Loki and Tempo, or Grafana Cloud? Want the stack on 
 
 - [**Backends**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/backends.md): the Compose stack in detail, the stack on another machine over Tailscale, an existing Prometheus, Loki and Tempo, other backends, Claude Code's telemetry, and the alert rules.
 - [**Grafana Cloud**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/grafana-cloud.md): sending to a Grafana Cloud stack through a local Collector, and loading the alert rules there.
-- [**Configuration**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/configuration.md): approval and verifying a release, every setting, API keys and headers, retries, and the status bar item.
+- [**Configuration**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/configuration.md): approval and verifying a release, every setting (CLI polling for bots and automations among them), API keys and headers, retries, and the status bar item.
 - [**Privacy**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/privacy.md): what leaves the machine, project filters, hashed names and the shared salt.
-- [**Signals**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/signals.md): every metric, log and span and which names stay stable, how agent states become tasks, joining Claude Code's telemetry, and the limits of Orca's plugin API.
+- [**Signals**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/signals.md): every metric, log and span and which names stay stable, how agent states become tasks, bots and automation runs through CLI polling, joining Claude Code's telemetry, and the limits of Orca's plugin API.
 
 ---
 

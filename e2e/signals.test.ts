@@ -7,6 +7,7 @@ import { assert, mockHost, mountWorker } from 'orca/testing'
 import * as testcontainers from 'testcontainers'
 import { METRICS, type MetricSpec } from '../src/signals'
 import * as main from '../src/worker'
+import { botOrca, fakeCli, finishedRuns } from './fake-cli'
 import { skip, type Stack, startStack } from './stack'
 
 let stack: Stack | undefined
@@ -67,8 +68,11 @@ async function scenario(endpoint: string): Promise<void> {
     ],
     truncated: false
   }
+  // CLI polling over a made-up Orca: the bot Scout has the workspace under it.
+  const orca = botOrca('/home/u/e2e')
+  main.cli.run = fakeCli(orca).run
   const host = mockHost({
-    settings: { endpoint, intervalSeconds: 5, resourceAttributes: 'deployment.environment=e2e' },
+    settings: { endpoint, intervalSeconds: 5, resourceAttributes: 'deployment.environment=e2e', pollCli: true },
     results: {
       'workspace.list': workspaces,
       'project.list': { projects: [{ id: 'p1', name: 'e2e-project', kind: 'git', hostId: 'local', path: '/home/u/e2e' }], truncated: false },
@@ -80,6 +84,9 @@ async function scenario(endpoint: string): Promise<void> {
   const worker = await mountWorker(main, { host })
   const id = 'p1::/home/u/e2e'
   const base = { workspaceId: id, workspaceListId: id, paneKey: 'pane-e2e', terminalId: 't1', sessionId: 's-e2e' }
+  // Runs that end after the first read are counted; a created workspace reads the CLI again.
+  await sleep(100)
+  orca.runs = finishedRuns(Date.now())
   await worker.emit('workspace.created', { workspaceId: id, workspaceListId: id, kind: 'worktree', path: '/home/u/e2e', branch: 'feat/e2e' })
   await worker.emit('workspace.changed', { context: { workspaceId: id, branch: 'feat/e2e', displayName: 'e2e-ws', terminals: [] } })
   // One finished task, and the agent working on a second one, so every gauge has a point.
@@ -116,6 +123,13 @@ async function scenario(endpoint: string): Promise<void> {
   const session = await series('orca_agent_session_info{deployment_environment="e2e"}')
   assert.equal(session[0]?.metric.session_id, 's-e2e')
   assert.equal(session[0]?.metric.vcs_ref_head_name, 'feat/e2e')
+  // The labels the Bots row of the dashboard groups on.
+  assert.equal(session[0]?.metric.orca_bot, 'Scout')
+  const runs = await series('orca_automation_runs_total{deployment_environment="e2e"}')
+  assert.deepEqual(
+    [runs[0]?.metric.orca_bot, runs[0]?.metric.orca_automation_trigger, runs[0]?.metric.orca_automation_run_status, runs[0]?.metric.error_type],
+    ['Scout', 'scheduled', 'completed', 'agentStoppedOnError']
+  )
 
   // Logs and spans: the Collector's file exporter flushes after its batch.
   const deadline = Date.now() + 30_000

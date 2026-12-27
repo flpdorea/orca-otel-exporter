@@ -1,5 +1,6 @@
 // Fakes three days of Orca activity for the dashboard screenshots: eight agent panes across four
-// projects, with tasks, waits for input, focus time and Claude Code's cost and token counters.
+// projects, with tasks, waits for input, focus time and Claude Code's cost and token counters,
+// and a bot with a worker and automations, as CLI polling reports them.
 // Writes <out>/data.om (OpenMetrics, for `promtool tsdb create-blocks-from openmetrics`) and
 // <out>/otlp/*.json (OTLP/HTTP JSON logs and spans for the Collector), and prints the time zone
 // to show the dashboard in: one where it is mid-afternoon now, so the working hours line up.
@@ -77,10 +78,11 @@ const BASE = {
 const TASK_BOUNDS = [10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400]
 const WAIT_BOUNDS = [5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400]
 
-type Pane = { agent: string; project: string; workspace: string; branch: string; kind: string; taskMin: number; waitMin: number }
+type Pane = { agent: string; project: string; workspace: string; branch: string; kind: string; taskMin: number; waitMin: number; bot?: string }
 const PANES: Pane[] = [
   { agent: 'claude', project: 'api', workspace: 'billing', branch: 'feat/usage-billing', kind: 'worktree', taskMin: 14, waitMin: 2.5 },
-  { agent: 'claude', project: 'api', workspace: 'login-timeout', branch: 'fix/login-timeout', kind: 'worktree', taskMin: 6, waitMin: 1.5 },
+  // A worker the bot Scout started: its worktree is under the bot.
+  { agent: 'claude', project: 'api', workspace: 'login-timeout', branch: 'fix/login-timeout', kind: 'worktree', taskMin: 6, waitMin: 1.5, bot: 'Scout' },
   { agent: 'codex', project: 'api', workspace: 'rate-limits', branch: 'feat/rate-limits', kind: 'worktree', taskMin: 9, waitMin: 2 },
   { agent: 'claude', project: 'web', workspace: 'onboarding', branch: 'feat/onboarding-v2', kind: 'worktree', taskMin: 11, waitMin: 3 },
   { agent: 'codex', project: 'web', workspace: 'deps', branch: 'chore/bump-deps', kind: 'worktree', taskMin: 4, waitMin: 1 },
@@ -199,6 +201,61 @@ const record = (store: Map<string, Hist>, key: string, bounds: number[], value: 
   store.set(key, hist)
 }
 
+// Bots and automations, as CLI polling reports them: two bots, one paused, and three automations
+// whose runs mostly complete. Their own random numbers, so the rest of the data stays as it was.
+let botSeed = 20261227
+function botRandom(): number {
+  botSeed = (botSeed + 0x6d2b79f5) | 0
+  let t = Math.imul(botSeed ^ (botSeed >>> 15), 1 | botSeed)
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+}
+const DELAY_BOUNDS = [1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600]
+const RUN_KINDS: [number, Record<string, string>][] = [
+  [0.62, { orca_bot: 'Scout', orca_automation_trigger: 'scheduled', orca_automation_run_status: 'completed' }],
+  [0.1, { orca_bot: 'Scout', orca_automation_trigger: 'event', orca_automation_run_status: 'completed' }],
+  [0.06, { orca_bot: 'Scout', orca_automation_trigger: 'manual', orca_automation_run_status: 'completed' }],
+  [0.05, { orca_bot: 'Scout', orca_automation_trigger: 'scheduled', orca_automation_run_status: 'completed', error_type: 'agentStoppedOnError' }],
+  [0.04, { orca_bot: 'Scout', orca_automation_trigger: 'scheduled', orca_automation_run_status: 'skipped_precheck' }],
+  [0.03, { orca_bot: 'Scout', orca_automation_trigger: 'scheduled', orca_automation_run_status: 'dispatch_failed', error_type: 'agentNeverStarted' }],
+  [0.1, { orca_automation_trigger: 'scheduled', orca_automation_run_status: 'completed' }]
+]
+const runCounts = new Map<string, number>()
+const delayHist = new Map<string, Hist>()
+let runWaitingUntil = 0
+function botSignals(t: number, at: number): void {
+  for (const [state, value] of [['active', 1], ['paused', 1]] as const) sample('orca_bot_count', 'gauge', labels({ orca_bot_state: state }), t, value)
+  sample('orca_automation_count', 'gauge', labels({ orca_bot: 'Scout', orca_automation_state: 'enabled' }), t, 2)
+  sample('orca_automation_count', 'gauge', labels({ orca_automation_state: 'enabled' }), t, 1)
+  sample('orca_automation_count', 'gauge', labels({ orca_bot: 'Scout', orca_automation_state: 'disabled' }), t, 1)
+  // Scheduled runs come around the clock, event and manual ones while people work.
+  if (botRandom() < 0.012 + 0.02 * at) {
+    let r = botRandom()
+    const kind = (RUN_KINDS.find(([weight]) => (r -= weight) <= 0) ?? RUN_KINDS[0])[1]
+    const key = labels(kind)
+    runCounts.set(key, (runCounts.get(key) ?? 0) + 1)
+    if (kind.orca_automation_trigger === 'scheduled' && kind.orca_automation_run_status !== 'skipped_precheck') {
+      record(delayHist, kind.orca_bot ?? '', DELAY_BOUNDS, Math.min(900, 3 * Math.exp((botRandom() + botRandom() + botRandom() - 1.5) * 1.8)))
+    }
+    if (botRandom() < 0.08) runWaitingUntil = t + 20 * 60
+  }
+  for (const [key, value] of runCounts) sample('orca_automation_runs', 'counter', key, t, value)
+  for (const [bot, hist] of delayHist) {
+    const base: Record<string, string> = bot ? { orca_bot: bot } : {}
+    let running = 0
+    ;[...DELAY_BOUNDS, Infinity].forEach((bound, i) => {
+      running += hist.buckets[i]
+      sample('orca_automation_run_start_delay_seconds', 'histogram', labels({ ...base, le: bound === Infinity ? '+Inf' : String(bound) }) + '|bucket', t, running)
+    })
+    sample('orca_automation_run_start_delay_seconds', 'histogram', labels(base) + '|sum', t, Math.round(hist.sum * 1000) / 1000)
+    sample('orca_automation_run_start_delay_seconds', 'histogram', labels(base) + '|count', t, hist.count)
+  }
+  sample('orca_automation_run_waiting', 'gauge', labels({ orca_bot: 'Scout', orca_automation_wait_reason: 'question' }), t, t < runWaitingUntil ? 1 : 0)
+  for (const command of ['worktree ps', 'bot list', 'automations list', 'automations runs']) {
+    for (const failure of ['call', 'parse']) sample('orca_exporter_cli_failures', 'counter', labels({ orca_cli_command: command, orca_cli_failure: failure }), t, 0)
+  }
+}
+
 for (let t = START - (START % STEP); t < END; t += STEP) {
   const current = new Map<string, number>()
   const oldest = { working: 0, needs_input: 0 }
@@ -234,14 +291,14 @@ for (let t = START - (START % STEP); t < END; t += STEP) {
   for (const [session, pane] of live) {
     sample('orca_agent_session_info', 'gauge', labels({
       session_id: session, orca_agent_name: pane.agent, orca_project: pane.project, orca_workspace: pane.workspace,
-      orca_workspace_kind: pane.kind, vcs_ref_head_name: pane.branch
+      orca_workspace_kind: pane.kind, vcs_ref_head_name: pane.branch, ...(pane.bot ? { orca_bot: pane.bot } : {})
     }), t, 1)
   }
 
   while (taskIndex < finished.length && finished[taskIndex].end <= t) {
     const task = finished[taskIndex++]
     const pane = PANES[task.pane]
-    const key = `${pane.project}|${pane.agent}|${task.outcome}`
+    const key = `${pane.project}|${pane.agent}|${task.outcome}|${pane.bot ?? ''}`
     counts.set(key, (counts.get(key) ?? 0) + 1)
     record(taskHist, `${pane.project}|${pane.agent}`, TASK_BOUNDS, task.end - task.start)
   }
@@ -251,8 +308,8 @@ for (let t = START - (START % STEP); t < END; t += STEP) {
     record(waitHist, `${pane.project}|${pane.agent}`, WAIT_BOUNDS, e - s)
   }
   for (const [key, value] of counts) {
-    const [project, agent, result] = key.split('|')
-    sample('orca_agent_tasks', 'counter', labels({ orca_project: project, orca_agent_name: agent, orca_agent_outcome: result }), t, value)
+    const [project, agent, result, bot] = key.split('|')
+    sample('orca_agent_tasks', 'counter', labels({ orca_project: project, orca_agent_name: agent, orca_agent_outcome: result, ...(bot ? { orca_bot: bot } : {}) }), t, value)
   }
   for (const [family, bounds, store] of [['orca_agent_task_duration_seconds', TASK_BOUNDS, taskHist], ['orca_agent_wait_duration_seconds', WAIT_BOUNDS, waitHist]] as const) {
     for (const [key, hist] of store) {
@@ -294,6 +351,7 @@ for (let t = START - (START % STEP); t < END; t += STEP) {
     const delta = (workspaceEvents.get(`${project}|created`) ?? 0) - (workspaceEvents.get(`${project}|removed`) ?? 0)
     sample('orca_workspace_count', 'gauge', labels({ orca_project: project, orca_workspace_kind: kind }), t, base + (kind === 'worktree' ? delta : 0))
   }
+  botSignals(t, at)
   sample('orca_exporter_up', 'gauge', labels({}), t, 1)
   if (random() < 0.0004) dropped += 1 + Math.floor(random() * 3)
   sample('orca_exporter_dropped', 'counter', labels({}), t, dropped)
@@ -341,7 +399,7 @@ for (const task of tasks) {
   const pane = PANES[task.pane]
   const common = {
     'orca.project': pane.project, 'orca.workspace': pane.workspace, 'orca.workspace.kind': pane.kind, 'vcs.ref.head.name': pane.branch,
-    'session.id': task.session, 'orca.pane.key': `pane-${task.pane}`, 'orca.agent.name': pane.agent
+    'session.id': task.session, 'orca.pane.key': `pane-${task.pane}`, 'orca.agent.name': pane.agent, 'orca.bot': pane.bot ?? null
   }
   const changes: [number, string, string, string | null][] = [[task.start, 'working', 'done', null]]
   for (const [s, e] of task.waits) {

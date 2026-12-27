@@ -21,6 +21,7 @@ orca-otel-exporter is an Orca plugin that exports Orca's workspace and agent lif
 ## Decisions to keep
 
 - Scope is Orca. What happens inside an agent (tool calls, tokens, cost) belongs to the agent's own telemetry; the two join on `session.id`.
+- Bots and automation runs come from polling Orca's CLI (`src/polling.ts`), off by default, until Orca has events for them. It reads only the commands listed in `docs/signals.md#bots-and-automations`, checks every field it takes (the CLI's JSON has no stability promise), and never logs or sends what the CLI printed beyond those fields.
 - An alert rule in `examples/alerts.yaml` never duplicates a notification Orca already shows, such as an agent waiting for input.
 - The README stays short and links to `docs/` for depth. It links files by full GitHub URL, because it also ships in the release zip. It has no badges.
 - The signal contract is frozen as described in `docs/signals.md#stability`, and 1.0 waits until it has proven stable. Before 1.0, a rename or removal is a breaking change: title it `feat!:` and list old and new names in a `BREAKING CHANGE:` footer. A squash merge keeps the footer only when the pull request body carries it in a `BEGIN_COMMIT_OVERRIDE` block.
