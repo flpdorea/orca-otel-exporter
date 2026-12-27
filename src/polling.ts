@@ -4,7 +4,7 @@
 // is left out and counted as a parse failure, and a read that fails keeps the last good answer.
 import type { BotLabel, BotPlaces } from './catalog'
 import { trimPath } from './catalog'
-import { type CliFailure, CliError, isRecord, resultOf, type RunCli } from './cli'
+import { type CliFailure, CliError, ERROR_CODE, isRecord, isSafeValue, resultOf, type RunCli } from './cli'
 import type { Attributes, Metric } from './otlp'
 import { METRICS, metric, VALUES } from './signals'
 import { Counter, Histogram } from './tracker'
@@ -22,8 +22,6 @@ const FINAL: readonly string[] = VALUES['orca.automation.run.status']
 const OPEN_STATUSES = ['pending', 'dispatching', 'dispatched']
 const WAIT_REASONS: readonly string[] = VALUES['orca.automation.wait.reason']
 
-/** Orca's error codes are words such as `agentStoppedOnError`; anything else is not passed on. */
-const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
 /** The OpenTelemetry value for an error outside the known set. */
 const OTHER_ERROR = '_OTHER'
 const MAX_ERROR_CODES = 64
@@ -55,6 +53,54 @@ type Known = { createdAt: number; final: boolean; delayed: boolean }
 export type BotSink = {
   setBots(bots: BotPlaces | null): void
   botLabel(name: string): BotLabel
+  /** Whether a project filter is set: an automation with no bot to match against one stays out. */
+  filtered(): boolean
+}
+
+type CounterPoint = { attributes: Attributes; value: number }
+type HistogramPoint = ReturnType<Histogram['points']>[number]
+
+/**
+ * A counter whose series start at 0: what is added shows from the second time the points are
+ * read. Runs are few, and a series that first appears at 1 hides that run from `increase()`.
+ */
+class LateCounter {
+  private counter = new Counter()
+  private pending: Attributes[] = []
+  add(attributes: Attributes): void {
+    this.counter.add(attributes, 0)
+    this.pending.push(attributes)
+  }
+  points(): CounterPoint[] {
+    const points = this.counter.points().map((point) => ({ ...point }))
+    for (const attributes of this.pending.splice(0)) this.counter.add(attributes)
+    return points
+  }
+}
+
+/** The same for a histogram: a series is first read empty. */
+class LateHistogram {
+  private histogram: Histogram
+  private pending: [Attributes, number][] = []
+  constructor(private bounds: number[]) {
+    this.histogram = new Histogram(bounds)
+  }
+  record(attributes: Attributes, value: number): void {
+    this.pending.push([attributes, value])
+  }
+  points(): HistogramPoint[] {
+    const points = this.histogram.points().map((point) => ({ ...point, counts: [...point.counts] }))
+    const present = new Set(points.map((point) => JSON.stringify(point.attributes)))
+    for (const [attributes, value] of this.pending.splice(0)) {
+      const key = JSON.stringify(attributes)
+      if (!present.has(key)) {
+        present.add(key)
+        points.push({ attributes, counts: new Array<number>(this.bounds.length + 1).fill(0), sum: 0, count: 0 })
+      }
+      this.histogram.record(attributes, value)
+    }
+    return points
+  }
 }
 
 /** One record of a list: what it holds, or null when a field is not what was expected. */
@@ -126,17 +172,19 @@ const readRun: Read<Run> = (row) => {
   }
 }
 
-/** A run that says it waits on something this plugin does not know: the wait is not counted. */
-const unknownWait = (row: Record<string, unknown>): boolean =>
-  isRecord(row.waiting) && !WAIT_REASONS.includes(String(row.waiting.on))
+/** A run that names something this plugin does not know as what it waits on: the wait is not counted. */
+const unknownWait = (row: Record<string, unknown>): boolean => {
+  const on = isRecord(row.waiting) ? text(row.waiting.on) : null
+  return on !== null && !WAIT_REASONS.includes(on)
+}
 
 export class Poller {
   private running = false
   private stopped = false
   private abort: AbortController | null = null
   private failures = new Counter()
-  private runs = new Counter()
-  private delays = new Histogram([...METRICS.automationStartDelay.bounds])
+  private runs = new LateCounter()
+  private delays = new LateHistogram([...METRICS.automationStartDelay.bounds])
   private bots: Map<string, Bot> | null = null
   private automations: Map<string, Automation> | null = null
   private open: Run[] | null = null
@@ -248,24 +296,35 @@ export class Poller {
     for (const run of this.known.values()) if (!run.final) oldestOpen = Math.min(oldestOpen, run.createdAt)
     const runs: Run[] = []
     let cursor: string | null = null
+    let oddWait = false
+    let oddCursor = false
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const { items, result } = await this.read<Run>(
         'automations runs',
         ['--limit', String(PAGE_SIZE), ...(cursor ? ['--cursor', cursor] : [])],
         'runs',
         (row) => {
-          if (unknownWait(row)) this.failed('automations runs', new CliError('parse', 'a run waits on something unknown'))
+          oddWait ||= unknownWait(row)
           return readRun(row)
         }
       )
       runs.push(...items)
       cursor = text(result.nextCursor)
+      // A cursor that cannot go back as an argument ends the read with the pages there are.
+      if (cursor !== null && !isSafeValue(cursor)) {
+        oddCursor = true
+        cursor = null
+      }
       const oldest = Math.min(...items.map((run) => run.createdAt))
       const reachedKnown = !first && items.some((run) => this.known.has(run.id)) && oldest <= oldestOpen
       if (cursor === null || items.length === 0 || oldest < horizon || reachedKnown) break
     }
+    if (oddWait) this.failed('automations runs', new CliError('parse', 'a run waits on something unknown'))
+    if (oddCursor) this.failed('automations runs', new CliError('parse', 'the cursor for the next page was not what was expected'))
     this.baselineAt ??= nowMs
-    for (const run of runs) this.note(run, first)
+    // A run past the horizon is no longer followed, nor remembered: taking note of it again
+    // would count it on every read.
+    for (const run of runs) if (run.createdAt >= horizon) this.note(run, first)
     for (const [id, run] of this.known) if (run.createdAt < horizon) this.known.delete(id)
     this.open = runs.filter((run) => run.status === null && run.createdAt >= horizon)
   }
@@ -299,11 +358,15 @@ export class Poller {
     return code
   }
 
-  /** The bot an automation runs as; no name for one that runs in a project or whose bot is unknown. */
+  /**
+   * The bot an automation runs as; no name for one that runs in a project or whose bot is unknown.
+   * Those cannot be matched against a project filter (the CLI's project is not read), so under
+   * any filter they stay out.
+   */
   private botOf(automationId: string): BotLabel {
     const botId = this.automations?.get(automationId)?.botId
     const name = botId ? this.bots?.get(botId)?.name : undefined
-    return name === undefined ? { name: null, excluded: false } : this.sink.botLabel(name)
+    return name === undefined ? { name: null, excluded: this.sink.filtered() } : this.sink.botLabel(name)
   }
 
   /** A gauge point that disappears would keep its last value in Prometheus for a while: send 0. */
@@ -355,8 +418,8 @@ export class Poller {
    * bot names as they were. Runs already counted stay counted.
    */
   restartCounters(): void {
-    this.runs = new Counter()
-    this.delays = new Histogram([...METRICS.automationStartDelay.bounds])
+    this.runs = new LateCounter()
+    this.delays = new LateHistogram([...METRICS.automationStartDelay.bounds])
     this.gaugeKeys.clear()
   }
 

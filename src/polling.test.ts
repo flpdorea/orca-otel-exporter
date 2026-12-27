@@ -23,8 +23,10 @@ async function catalogOf(privacy?: Privacy): Promise<Catalog> {
 type Points = Record<string, number>
 
 /** Each metric's points as `name{attributes}` to value, attributes without the ones left out. */
-function points(poller: Poller): Points {
+function points(poller: Poller, settled = true): Points {
   const out: Points = {}
+  // What a run adds shows from the second read on: a new series is first sent at 0.
+  if (settled) poller.metrics()
   for (const metric of poller.metrics()) {
     for (const point of metric.points) {
       const attributes = Object.entries(point.attributes)
@@ -272,6 +274,96 @@ test('bot names follow the project name setting, and a bot whose home is filtere
     assert.equal(excluded.catalog.describe('p1::/home/u/w1').bot ?? null, null, exclude)
     assert.deepEqual(Object.keys(found).filter((key) => key.includes('Scout')), [], exclude)
     assert.equal(found['orca.bot.count{orca.bot.state=active}'], 0, exclude)
-    assert.equal(found['orca.automation.count{orca.automation.state=disabled}'], 1, exclude)
+    assert.equal(found['orca.automation.count{orca.automation.state=disabled}'], undefined, `${exclude}: an automation outside bots cannot be matched`)
   }
+})
+
+test('a new run series is first sent at 0, so the rate over it sees its first run', async () => {
+  const orca = botOrca('/home/u/w1')
+  const { poller } = await setup(orca)
+  await poller.poll(NOW)
+  orca.runs = finishedRuns(NOW + 1000)
+  await poller.poll(NOW + 60_000)
+  const run = 'orca.automation.runs{orca.bot=Scout,orca.automation.trigger=scheduled,orca.automation.run.status=completed,error.type=agentStoppedOnError}'
+  const delay = 'orca.automation.run.start.delay{orca.bot=Scout}'
+  const first = points(poller, false)
+  assert.deepEqual([first[run], first[delay]], [0, 0])
+  const second = points(poller, false)
+  assert.deepEqual([second[run], second[delay]], [1, 1])
+})
+
+test('a run older than a week on a page still read is not counted again', async () => {
+  const orca = botOrca('/home/u/w1')
+  const { poller } = await setup(orca)
+  await poller.poll(NOW)
+  orca.runs = [{ id: 'r1', automationId: 'a1', status: 'completed', trigger: 'scheduled', createdAt: NOW + 1000, scheduledFor: NOW, dispatchedAt: NOW + 1000 }]
+  await poller.poll(NOW + 60_000)
+  const day = 24 * 3600_000
+  for (const days of [8, 8.1, 8.2, 9]) await poller.poll(NOW + days * day)
+  const found = points(poller)
+  assert.equal(found['orca.automation.runs{orca.bot=Scout,orca.automation.trigger=scheduled,orca.automation.run.status=completed}'], 1)
+  assert.equal(found['orca.automation.run.start.delay{orca.bot=Scout}'], 1)
+})
+
+test('under a project filter, what cannot be matched stays out: automations outside bots, and a bot with no home found', async () => {
+  const orca = botOrca('/home/u/w1')
+  // The bot's home is not listed: only its name could be matched, and a filter may name its folder.
+  orca.worktrees = orca.worktrees.filter((row) => !row.botHome)
+  const { poller, catalog } = await setup(orca, new Privacy({ include: [], exclude: ['scout'], projectNames: 'keep', otherNames: 'keep', salt: 's' }))
+  await poller.poll(NOW)
+  orca.runs = [
+    { id: 'r1', automationId: 'a2', status: 'completed', trigger: 'manual', createdAt: NOW + 1 },
+    { id: 'r2', automationId: 'a1', status: 'completed', trigger: 'manual', createdAt: NOW + 2 }
+  ]
+  await poller.poll(NOW + 60_000)
+  const found = points(poller)
+  assert.deepEqual(Object.keys(found).filter((key) => key.startsWith('orca.automation')), [])
+  assert.equal(found['orca.bot.count{orca.bot.state=active}'], 0)
+  assert.equal(catalog.describe('p1::/home/u/w1').bot, null)
+})
+
+test('a run that waits on nothing named is not a failure, and an unknown wait counts once a read', async () => {
+  const orca = botOrca('/home/u/w1') as unknown as Record<string, unknown[]>
+  const { poller } = await setup(orca as unknown as FakeOrca)
+  await poller.poll(NOW)
+  const run = { automationId: 'a1', status: 'dispatched', trigger: 'manual', createdAt: NOW + 1 }
+  orca.runs = [{ ...run, id: 'r1', waiting: {} }, { ...run, id: 'r2', waiting: { on: null } }]
+  await poller.poll(NOW + 60_000)
+  assert.deepEqual(failures(points(poller)), {})
+  orca.runs = [{ ...run, id: 'r1', waiting: { on: 'the weather' } }, { ...run, id: 'r2', waiting: { on: 'the tide' } }]
+  await poller.poll(NOW + 120_000)
+  assert.deepEqual(failures(points(poller)), { 'orca.exporter.cli.failures{orca.cli.command=automations runs,orca.cli.failure=parse}': 1 })
+})
+
+test('a cursor that cannot go back as an argument ends the read with the first page, counted once', async () => {
+  const orca = botOrca('/home/u/w1')
+  const catalog = await catalogOf()
+  const cli = fakeCli(orca)
+  const run: RunCli = async (args) => {
+    const answer = await cli.run(args)
+    return args[1] === 'runs' ? answer.replace('"nextCursor":null', '"nextCursor":"--pairing-code x"') : answer
+  }
+  const poller = new Poller(run, catalog)
+  await poller.poll(NOW)
+  orca.runs = [{ id: 'r1', automationId: 'a1', status: 'completed', trigger: 'manual', createdAt: NOW + 1 }]
+  await poller.poll(NOW + 60_000)
+  const found = points(poller)
+  assert.equal(found['orca.automation.runs{orca.bot=Scout,orca.automation.trigger=manual,orca.automation.run.status=completed}'], 1)
+  assert.equal(found['orca.exporter.cli.failures{orca.cli.command=automations runs,orca.cli.failure=parse}'], 2)
+  assert.equal(cli.calls.filter((call) => call.includes('--cursor')).length, 0)
+})
+
+test('a workspace removed keeps its bot for its agents\' last signals', async () => {
+  const list = { workspaces: rows, truncated: false }
+  const catalog = new Catalog(async () => list)
+  await catalog.refresh(true)
+  const orca = botOrca('/home/u/w1')
+  const poller = new Poller(fakeCli(orca).run, catalog)
+  await poller.poll(NOW)
+  list.workspaces = rows.filter((row) => row.path !== '/home/u/w1')
+  orca.worktrees = orca.worktrees.filter((row) => row.path !== '/home/u/w1')
+  await catalog.refresh(true)
+  await poller.poll(NOW + 60_000)
+  await poller.poll(NOW + 120_000)
+  assert.equal(catalog.describe('p1::/home/u/w1').bot, 'Scout')
 })

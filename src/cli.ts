@@ -24,6 +24,12 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 /** Arguments are fixed words, numbers and the CLI's own cursors: anything else is refused. */
 const SAFE_ARGUMENT = /^[A-Za-z0-9_=+/.:-]+$/
 
+/** Whether a value the CLI returned, such as a cursor, can be handed back to it as an argument. */
+export const isSafeValue = (value: string): boolean => SAFE_ARGUMENT.test(value) && !value.startsWith('-')
+
+/** What an error code of the CLI looks like, such as `runtime_unavailable`. */
+export const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
+
 /**
  * The commands to try, in order. Orca names its launcher in `ORCA_CLI_COMMAND` on macOS and
  * Windows; on Linux it puts the CLI's folder first on the worker's `PATH`, as `orca` and, where
@@ -42,8 +48,9 @@ function run(command: string, args: string[], signal?: AbortSignal): Promise<str
       batch ? `"${command}"` : command,
       args,
       { timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true, shell: batch, signal },
-      // A command that exits with an error still prints its JSON answer, which says why.
-      (error, stdout) => (error && !stdout ? reject(error) : resolve(stdout))
+      // A command that exits with an error still prints its JSON answer, which says why. One
+      // that was stopped (too slow, too much output, the plugin ending) printed only part of it.
+      (error, stdout) => (error && (!stdout || error.killed || typeof error.code !== 'number') ? reject(error) : resolve(stdout))
     )
   })
 }
@@ -85,7 +92,8 @@ export function resultOf(stdout: string): Record<string, unknown> {
   }
   if (!isRecord(body)) throw new CliError('parse', 'the Orca CLI answered something other than an object')
   if (body.ok !== true) {
-    const error = isRecord(body.error) && typeof body.error.code === 'string' ? body.error.code : 'no reason given'
+    const code = isRecord(body.error) ? body.error.code : null
+    const error = typeof code === 'string' && ERROR_CODE.test(code) ? code : 'no reason given'
     throw new CliError('call', `the Orca CLI refused: ${error}`)
   }
   if (!isRecord(body.result)) throw new CliError('parse', "the Orca CLI's answer has no result")

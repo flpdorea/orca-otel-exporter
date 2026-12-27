@@ -284,23 +284,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let pollSoonTimer: ReturnType<typeof setTimeout> | null = null
   let skipLogged = false
-  const poll = (): void => {
+  /** Set at deactivate: nothing starts polling again afterwards. */
+  let ended = false
+  /** Reads the CLI now; `skipped` runs when the read before was still under way. */
+  const poll = (skipped: () => void): void => {
     const current = poller
     if (!current) return
     void current
       .poll(Date.now())
       .then((ran) => {
-        if (ran || skipLogged) return
-        skipLogged = true
-        orca.log('a read of the Orca CLI was still running when the next was due: that cycle was skipped')
+        if (!ran && poller === current) skipped()
       })
       .catch((error: unknown) => orca.log(`polling the Orca CLI failed: ${String(error)}`))
   }
+  const pollOnTime = (): void =>
+    poll(() => {
+      if (skipLogged) return
+      skipLogged = true
+      orca.log('a read of the Orca CLI was still running when the next was due: that cycle was skipped')
+    })
+  // The read under way may already be past the workspaces: one more is tried after it.
   const pollSoon = (): void => {
     if (!poller || pollSoonTimer) return
     pollSoonTimer = setTimeout(() => {
       pollSoonTimer = null
-      poll()
+      poll(pollSoon)
     }, POLL_SOON_MS)
   }
   const stopPolling = (): void => {
@@ -313,6 +321,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   let polled = ''
   const applyPolling = (): void => {
+    if (ended) return
     const key = config.pollCli ? String(config.pollIntervalSeconds) : ''
     if (key === polled) return
     polled = key
@@ -324,11 +333,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.log('polling the Orca CLI is off')
       return
     }
-    pollTimer = setInterval(poll, config.pollIntervalSeconds * 1000)
+    pollTimer = setInterval(pollOnTime, config.pollIntervalSeconds * 1000)
     if (running) return
     poller = new Poller(cli.run, catalog, (message) => orca.log(message))
     orca.log(`polling the Orca CLI every ${config.pollIntervalSeconds} seconds`)
-    poll()
+    pollOnTime()
   }
   let appliedPrivacy = ''
   const applyPrivacy = (): void => {
@@ -509,7 +518,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   const timer = setInterval(() => void flush(), config.intervalSeconds * 1000)
-  state = { exporter, timer, metrics, held, stopPolling }
+  state = {
+    exporter,
+    timer,
+    metrics,
+    held,
+    stopPolling: () => {
+      ended = true
+      stopPolling()
+    }
+  }
 
   orca.settings.onDidChange(() => {
     void readConfig(orca)

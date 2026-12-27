@@ -120,7 +120,21 @@ export class Catalog {
 
   /** The bots of workspaces, from the CLI poll; null when polling is off or has not answered. */
   setBots(bots: BotPlaces | null): void {
+    // A workspace removed since keeps its bot, as it keeps its row: its agent's last signals
+    // (an abandoned task) still name the bot.
+    if (bots && this.bots) {
+      for (const row of this.departed.values()) {
+        const path = trimPath(row.path)
+        const bot = this.bots.byPath.get(path)
+        if (bot !== undefined && !bots.byPath.has(path)) bots.byPath.set(path, bot)
+      }
+    }
     this.bots = bots
+  }
+
+  /** Whether any project filter is set: what cannot be matched against one stays out. */
+  filtered(): boolean {
+    return this.privacy.filters()
   }
 
   /**
@@ -130,6 +144,8 @@ export class Catalog {
    */
   botLabel(name: string): BotLabel {
     const home = this.bots?.homes.get(name) ?? null
+    // A bot whose home is not known cannot be matched against a filter: under any, it stays out.
+    if (home === null && this.privacy.filters()) return { name: null, excluded: true }
     const allowed = this.privacy.allows(name, home) && (home === null || this.privacy.allows(folderName(home), home))
     return allowed ? { name: this.privacy.project(name), excluded: false } : { name: null, excluded: true }
   }
