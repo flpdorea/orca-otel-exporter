@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/flpdorea/orca-otel-exporter/compare/v0.3.0...v0.4.0) (2026-12-28)
+
+
+### Features
+
+* **polling:** tag agents with their bot and count automation runs by polling the orca cli ([#66](https://github.com/flpdorea/orca-otel-exporter/issues/66)) ([b2c6413](https://github.com/flpdorea/orca-otel-exporter/commit/b2c6413d5fdcc796edb797acf5173f3d0cf4a502))
+
 ## [0.3.0](https://github.com/flpdorea/orca-otel-exporter/compare/v0.2.0...v0.3.0) (2026-12-18)
 
 
