@@ -76,7 +76,7 @@ Everything else in the dashboard works without it. How the two join is in [signa
 
 ## Alert rules
 
-[`examples/alerts.yaml`](../examples/alerts.yaml) holds six Prometheus alerting rules for what Orca cannot tell you itself, because it needs history or totals. (Orca already notifies when an agent waits on you.)
+[`examples/alerts.yaml`](../examples/alerts.yaml) holds seven Prometheus alerting rules for what Orca cannot tell you itself, because it needs history or totals. (Orca already notifies when an agent waits on you.)
 
 | Alert | Fires when | What it usually means |
 |---|---|---|
@@ -86,6 +86,7 @@ Everything else in the dashboard works without it. How the two join is in [signa
 | `OrcaTaskRunningLong` | A task has kept working for over 2 hours. | An agent stuck in a loop. |
 | `OrcaExporterSilent` | The exporter was seen in the last day but not in the last 15 minutes. | Orca or the plugin stopped, or exports fail. |
 | `OrcaExporterDropping` | The exporter dropped logs or spans in the last 15 minutes. | Its queue filled or the receiver refused them; dashboards miss data. |
+| `OrcaCliPollingFailing` | With [CLI polling](signals.md#bots-and-automations) on, 3 or more reads of one Orca CLI command failed in an hour. | An Orca update changed what the CLI prints (`parse`), or the CLI cannot be run or is refused (`call`); bot names and automation runs are stale or missing. |
 
 [`examples/alerts.test.yaml`](../examples/alerts.test.yaml) checks each rule where it must fire and where it must not (`promtool test rules examples/alerts.test.yaml`); CI runs it.
 

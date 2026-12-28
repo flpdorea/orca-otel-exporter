@@ -28,6 +28,19 @@ groups:
           summary: The Orca exporter is dropping telemetry
           description: "{{ $labels.host_name }} dropped {{ $value | humanize }} logs or spans in 15 minutes: its queue was full or the receiver refused them."
 
+      - alert: OrcaCliPollingFailing
+        # Only with "Poll the Orca CLI" on: 3 or more reads of one command failed in an hour.
+        # `parse` means the CLI answered something the plugin does not expect, usually after an
+        # Orca update; `call` that it could not be run, was refused or ran too long. Bot names
+        # and automation runs are stale or missing meanwhile. One failure, as when Orca
+        # restarts, does not fire.
+        expr: sum by (host_name, user_name, orca_cli_command, orca_cli_failure) (increase(orca_exporter_cli_failures_total[1h])) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: The Orca exporter cannot read the Orca CLI
+          description: "On {{ $labels.host_name }}, reads of `orca {{ $labels.orca_cli_command }}` keep failing ({{ $labels.orca_cli_failure }}): bots and automation runs are stale or missing."
+
       - alert: OrcaTaskRunningLong
         # orca.agent.oldest is the longest current working task, per machine.
         expr: max by (host_name, user_name) (orca_agent_oldest_seconds{orca_agent_state="working"}) > 7200
