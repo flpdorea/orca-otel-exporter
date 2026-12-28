@@ -5,6 +5,7 @@ import { hostname, userInfo } from 'node:os'
 import { AgentNames } from './agents'
 import { Catalog, type WorkspaceRow } from './catalog'
 import { execCli, type RunCli } from './cli'
+import { DefaultsFile, type FileDefaults, type ReadText } from './defaults'
 import { Focus } from './focus'
 import { HEADERS_SECRET, parseHeaders } from './headers'
 import { Health, type Notice, type StatusView } from './health'
@@ -40,15 +41,25 @@ export const DEFAULTS = {
 /** How Orca's CLI is run; tests put their own in its place. */
 export const cli: { run: RunCli } = { run: execCli() }
 
+/** Where the defaults file is looked for and how it is read; tests put their own in its place. */
+export const defaultsSource: { folder: string | undefined; readText?: ReadText } = { folder: process.env.ORCA_USER_DATA_PATH }
+
 export type Config = typeof DEFAULTS
 
-export async function readConfig(orca: OrcaWorkerApi): Promise<Config> {
+/**
+ * The settings in use. `fileDefaults` (the defaults file) stands in for a polling setting the
+ * person never changed in Orca's Settings: `orca-plugin.json` gives those two no default, so
+ * Orca hands back no value for them until then, and a value set in the app always wins.
+ */
+export async function readConfig(orca: OrcaWorkerApi, fileDefaults: FileDefaults = {}): Promise<Config> {
   const values = await orca.settings.get()
   const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
   const flag = (value: unknown): boolean => (typeof value === 'boolean' ? value : true)
   const endpoint = text(values.endpoint) || DEFAULTS.endpoint
   const resourceAttributes = typeof values.resourceAttributes === 'string' ? values.resourceAttributes : DEFAULTS.resourceAttributes
   const interval = typeof values.intervalSeconds === 'number' ? values.intervalSeconds : DEFAULTS.intervalSeconds
+  const pollInterval =
+    typeof values.pollIntervalSeconds === 'number' ? values.pollIntervalSeconds : (fileDefaults.pollIntervalSeconds ?? DEFAULTS.pollIntervalSeconds)
   return {
     endpoint,
     logsEndpoint: text(values.logsEndpoint),
@@ -65,8 +76,8 @@ export async function readConfig(orca: OrcaWorkerApi): Promise<Config> {
     projectNames: mode(values.projectNames),
     branchNames: mode(values.branchNames),
     // Off unless turned on: polling starts Orca's CLI several times a cycle.
-    pollCli: values.pollCli === true,
-    pollIntervalSeconds: Math.min(3600, Math.max(30, Math.trunc(typeof values.pollIntervalSeconds === 'number' ? values.pollIntervalSeconds : DEFAULTS.pollIntervalSeconds)))
+    pollCli: typeof values.pollCli === 'boolean' ? values.pollCli : (fileDefaults.pollCli ?? DEFAULTS.pollCli),
+    pollIntervalSeconds: Math.min(3600, Math.max(30, Math.trunc(pollInterval)))
   }
 }
 
@@ -210,7 +221,9 @@ async function storedHeaders(orca: OrcaWorkerApi): Promise<Record<string, string
 const STATUS_ITEM = 'health'
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const config = await readConfig(orca)
+  // Read at startup and when a setting changes, never on a poll.
+  const defaultsFile = new DefaultsFile(defaultsSource.folder, (message) => orca.log(message), defaultsSource.readText)
+  const config = await readConfig(orca, await defaultsFile.read())
   const initialHeaders = await storedHeaders(orca)
   const health = new Health(targetOf(urlsFor(config)))
   // The status bar and notifications exist only in the desktop app: elsewhere the calls fail.
@@ -530,7 +543,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   orca.settings.onDidChange(() => {
-    void readConfig(orca)
+    void defaultsFile
+      .read()
+      .then((fileDefaults) => readConfig(orca, fileDefaults))
       .then((next) => {
         Object.assign(config, { ...next, intervalSeconds: config.intervalSeconds })
         applyPrivacy()

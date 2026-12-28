@@ -111,7 +111,7 @@ Already running Prometheus, Loki and Tempo, or Grafana Cloud? Want the stack on 
 
 - [**Backends**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/backends.md): the Compose stack in detail, the stack on another machine over Tailscale, an existing Prometheus, Loki and Tempo, other backends, Claude Code's telemetry, and the alert rules.
 - [**Grafana Cloud**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/grafana-cloud.md): sending to a Grafana Cloud stack through a local Collector, and loading the alert rules there.
-- [**Configuration**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/configuration.md): approval and verifying a release, every setting (CLI polling for bots and automations among them), API keys and headers, retries, and the status bar item.
+- [**Configuration**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/configuration.md): approval and verifying a release, every setting (CLI polling for bots and automations among them, and the file that turns it on outside the app), API keys and headers, retries, and the status bar item.
 - [**Privacy**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/privacy.md): what leaves the machine, project filters, hashed names and the shared salt.
 - [**Signals**](https://github.com/flpdorea/orca-otel-exporter/blob/main/docs/signals.md): every metric, log and span and which names stay stable, how agent states become tasks, bots and automation runs through CLI polling, joining Claude Code's telemetry, and the limits of Orca's plugin API.
 

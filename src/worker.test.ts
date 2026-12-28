@@ -535,6 +535,68 @@ test('the Orca CLI is never run unless polling is turned on, and no signal names
   }
 })
 
+test('the defaults file stands in for a polling setting never changed in the app, and a setting made there wins', async () => {
+  const worker = await mountWorker({ default: async (orca) => {
+    const poll = async (file: object) => {
+      const { pollCli, pollIntervalSeconds } = await main.readConfig(orca, file)
+      return [pollCli, pollIntervalSeconds]
+    }
+    assert.deepEqual(await poll({}), [false, 60])
+    assert.deepEqual(await poll({ pollCli: true, pollIntervalSeconds: 120 }), [true, 120])
+    assert.deepEqual(await poll({ pollIntervalSeconds: 1 }), [false, 30])
+    await orca.settings.set('pollCli', false)
+    assert.deepEqual(await poll({ pollCli: true, pollIntervalSeconds: 120 }), [false, 120])
+    await orca.settings.set('pollCli', true)
+    await orca.settings.set('pollIntervalSeconds', 300)
+    assert.deepEqual(await poll({ pollCli: false, pollIntervalSeconds: 120 }), [true, 300])
+  } }, { host: mockHost() })
+  await worker.deactivate()
+})
+
+test('a defaults file turns polling on at startup, is read again when a setting changes, and never on a poll', async () => {
+  const { restore } = captureFetch()
+  const cli = fakeCli(botOrca('/home/u/w1'))
+  const realCli = main.cli.run
+  const realSource = { ...main.defaultsSource }
+  main.cli.run = cli.run
+  const reads: string[] = []
+  let file = '{"pollCli": true}'
+  main.defaultsSource.folder = '/data/orca'
+  main.defaultsSource.readText = async (path) => {
+    reads.push(path)
+    return file
+  }
+  let api: any
+  const worker = await mountWorker(
+    { default: async (orca) => { api = orca; await main.default(orca) }, deactivate: main.deactivate },
+    { host: mockHost({ results: { 'workspace.list': botWorkspaces } }) }
+  )
+  try {
+    await settle()
+    assert.equal(cli.calls.length, 4, 'the file turned polling on')
+    assert.deepEqual(reads, ['/data/orca/otel-exporter.json'])
+    file = 'no longer JSON'
+    await api.settings.set('compression', 'gzip')
+    await settle()
+    assert.equal(reads.length, 2, 'read again when a setting changed')
+    assert.ok(worker.logs.some((line) => String(line).includes('polling the Orca CLI is off')))
+    assert.equal(worker.logs.filter((line) => String(line).includes('defaults file otel-exporter.json: is not valid JSON; ignored')).length, 1)
+    file = '{"pollCli": true}'
+    await api.settings.set('pollCli', false)
+    await settle()
+    assert.equal(cli.calls.length, 4, 'off in the app wins over the file')
+    await api.settings.set('pollCli', true)
+    await settle()
+    assert.equal(cli.calls.length, 8)
+    assert.equal(reads.length, 4)
+  } finally {
+    await worker.deactivate()
+    main.cli.run = realCli
+    Object.assign(main.defaultsSource, { readText: undefined }, realSource)
+    restore()
+  }
+})
+
 test('with polling on, a session in a workspace under a bot or in its home names the bot, and bots are counted', async () => {
   const { sent, restore } = captureFetch()
   const cli = fakeCli(botOrca('/home/u/w1'))
