@@ -24,10 +24,32 @@ Under the plugin in Orca's Settings:
 | Export interval | 15 seconds | How often queued logs, spans and a metrics snapshot are sent (5 to 300). |
 | Only these projects, Leave out projects | empty | Comma-separated globs of projects to export, or never to export; see [Privacy](privacy.md). |
 | Project names; Branch and workspace names | Send as they are | `Hash` or `Leave out`; see [Privacy](privacy.md). |
+| Poll the Orca CLI for bots and automations | off | Runs Orca's own CLI on a timer to learn which bot each workspace is under and how automation runs end, which Orca's plugin API does not offer yet. It adds `orca.bot` to agents' signals and the bot and automation metrics; see [Bots and automations](signals.md#bots-and-automations) for what it reads and its limits. A [defaults file](#defaults-file) can turn it on outside the app. |
+| CLI polling interval | 60 seconds | How often the CLI is read when polling is on (30 to 3600). Each cycle starts the CLI four times or more; a cycle still running when the next is due is skipped. |
 
 Every signal carries the resource attributes `service.name=orca`, `service.version`, `host.name`, `service.instance.id` (the host name too, so Prometheus tells two Orca hosts apart) and `user.name` (the operating system user Orca runs as), plus the ones you set, which win.
 
 When the receiver is unreachable or answers 408, 429 or 5xx, logs and spans wait in a queue of at most 1000 each, oldest dropped first, and go out on the next flush that works. Another 4xx means the receiver will never take that batch, so it is dropped. Metrics are cumulative, so the next snapshot covers a missed one. When Orca stops the plugin, it sends what is left within Orca's two-second limit.
+
+## Defaults file
+
+Orca has no way yet to set a plugin's settings outside the app, which a setup that configures its machines declaratively needs to turn CLI polling on. Until Orca has one, the plugin reads defaults for the two polling settings from a JSON file, `otel-exporter.json` in Orca's user data folder (the folder Orca gives the plugin as `ORCA_USER_DATA_PATH`; `~/.config/orca` on Linux unless Orca was started with another):
+
+```json
+{ "pollCli": true, "pollIntervalSeconds": 60 }
+```
+
+| Key | Type | Stands in for |
+|---|---|---|
+| `pollCli` | `true` or `false` | Poll the Orca CLI for bots and automations |
+| `pollIntervalSeconds` | number, 30 to 3600 (clamped) | CLI polling interval |
+
+Both keys are optional, and no other setting is read from the file.
+
+- **The app wins.** A value from the file is used only while that setting was never changed in Orca's Settings. Once you set it there, on or off, the file no longer counts for it.
+- **Settings does not show it.** A setting never changed in the app shows there as off, or empty, also while the file turns it on. The plugin's log (`orca plugin logs flpdorea.otel-exporter`) says whether it polls and how often.
+- **Read at startup and when a setting changes**, not on every poll: after editing the file, restart Orca or disable and enable the plugin.
+- **A broken file never stops the plugin.** No file is normal. A file that cannot be read, is not a JSON object or has a value of the wrong type is ignored, in whole or for that value, and the log says so once, without anything the file holds.
 
 ## Headers and API keys
 

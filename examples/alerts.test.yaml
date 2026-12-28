@@ -10,6 +10,10 @@ tests:
         values: '1x60'
       - series: 'orca_exporter_dropped_total{host_name="h", user_name="u"}'
         values: '0x30 0+5x10 50x30'
+      - series: 'orca_exporter_cli_failures_total{host_name="h", user_name="u", orca_cli_command="bot list", orca_cli_failure="parse"}'
+        values: '0x30 0+1x10 10x90'
+      - series: 'orca_exporter_cli_failures_total{host_name="h", user_name="u", orca_cli_command="worktree ps", orca_cli_failure="call"}'
+        values: '0x30 1x100'
       - series: 'orca_agent_oldest_seconds{host_name="h", user_name="u", orca_agent_state="working"}'
         values: '0+60x150'
       - series: 'orca_agent_tasks_total{host_name="h", user_name="u", orca_agent_name="codex", orca_agent_outcome="failure"}'
@@ -49,6 +53,25 @@ tests:
               description: "h dropped 20 logs or spans in 15 minutes: its queue was full or the receiver refused them."
       - eval_time: 70m
         alertname: OrcaExporterDropping
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: OrcaCliPollingFailing
+        exp_alerts: []
+      # Ten failed reads of one command fire; a single failure of another does not.
+      - eval_time: 45m
+        alertname: OrcaCliPollingFailing
+        exp_alerts:
+          - exp_labels:
+              host_name: h
+              user_name: u
+              orca_cli_command: bot list
+              orca_cli_failure: parse
+              severity: warning
+            exp_annotations:
+              summary: "The Orca exporter cannot read the Orca CLI"
+              description: "On h, reads of `orca bot list` keep failing (parse): bots and automation runs are stale or missing."
+      - eval_time: 120m
+        alertname: OrcaCliPollingFailing
         exp_alerts: []
       - eval_time: 100m
         alertname: OrcaTaskRunningLong

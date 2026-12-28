@@ -139,6 +139,21 @@
           "Hash",
           "Leave out"
         ]
+      },
+      {
+        "key": "pollCli",
+        "title": "Poll the Orca CLI for bots and automations",
+        "description": "Off by default. When on, the plugin runs Orca's own CLI on a timer to learn which bot each workspace is under and how automation runs end, which Orca's plugin API does not offer yet. Each cycle starts the CLI four times or more. While never set here, a defaults file can turn it on (see the configuration docs).",
+        "type": "boolean"
+      },
+      {
+        "key": "pollIntervalSeconds",
+        "title": "CLI polling interval (seconds)",
+        "description": "How often the Orca CLI is read when polling is on: 60 seconds unless set here or in the defaults file. A cycle still running when the next is due costs that cycle.",
+        "type": "integer",
+        "placeholder": "60",
+        "minimum": 30,
+        "maximum": 3600
       }
     ],
     "panels": [

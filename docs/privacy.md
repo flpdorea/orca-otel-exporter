@@ -4,7 +4,7 @@ What leaves the machine, and the settings that limit it. Settings are under the 
 
 ## What is sent
 
-Only metadata: workspace, project and branch names, agent states and outcomes, durations and session ids. Never prompt text, terminal titles (agents put the task in them), terminal output or tool input and output. The full list is in [signals.md](signals.md).
+Only metadata: workspace, project and branch names, agent states and outcomes, durations and session ids; with CLI polling turned on, also bot names and the counts, statuses and error codes of automation runs. Never prompt text, terminal titles (agents put the task in them), terminal output or tool input and output. The full list is in [signals.md](signals.md).
 
 ## Filters and names
 

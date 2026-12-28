@@ -1,4 +1,5 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { botOrca, fakeCli } from '../e2e/fake-cli'
 import * as main from './worker'
 
 type Sent = { url: string; body: any; headers: Record<string, string> }
@@ -101,7 +102,9 @@ test('falls back to the defaults for missing or invalid settings', async () => {
       includeProjects: '',
       excludeProjects: '',
       projectNames: 'keep',
-      branchNames: 'keep'
+      branchNames: 'keep',
+      pollCli: false,
+      pollIntervalSeconds: 60
     })
   } }, { host })
   await worker.deactivate()
@@ -493,6 +496,154 @@ test('focus time goes out for the workspace Orca says is focused', async () => {
     const point = focus.sum.dataPoints[0]
     assert.ok(point.attributes.some((a: any) => a.key === 'orca.project' && a.value.stringValue === 'fleet'))
   } finally {
+    restore()
+  }
+})
+
+/** The data points of a metric in what was sent last, as name-to-value attribute maps. */
+function lastPoints(sent: Sent[], name: string): Record<string, unknown>[] {
+  const bodies = sent.filter((s) => s.url.endsWith('/v1/metrics'))
+  const metric = bodies.at(-1)?.body.resourceMetrics[0].scopeMetrics[0].metrics.find((m: any) => m.name === name)
+  const points = metric ? (metric.gauge ?? metric.sum ?? metric.histogram).dataPoints : []
+  return points.map((point: any) => Object.fromEntries(point.attributes.map((a: any) => [a.key, Object.values(a.value)[0]])))
+}
+
+const botWorkspaces = {
+  workspaces: [
+    ...workspaces.workspaces,
+    { id: 'folder:1', kind: 'folder', name: 'scout', project: null, projectId: null, path: '/home/u/.orca/bots/scout', branch: null, hostId: 'local' }
+  ],
+  truncated: false
+}
+
+test('the Orca CLI is never run unless polling is turned on, and no signal names a bot', async () => {
+  const { sent, restore } = captureFetch()
+  const cli = fakeCli(botOrca('/home/u/w1'))
+  const realCli = main.cli.run
+  main.cli.run = cli.run
+  const worker = await mountWorker(main, { host: mockHost({ results: { 'workspace.list': botWorkspaces } }) })
+  try {
+    await worker.emit('agent.status.changed', { workspaceId: 'p1::/home/u/w1', workspaceListId: 'p1::/home/u/w1', paneKey: 'k', sessionId: 's1', state: 'working', receivedAt: Date.now() - 2000 })
+    await worker.deactivate()
+    assert.deepEqual(cli.calls, [])
+    const text = JSON.stringify(sent.map((s) => s.body))
+    assert.ok(text.includes('orca.agent.session.info'))
+    for (const name of ['orca.bot', 'orca.automation', 'orca.exporter.cli']) assert.ok(!text.includes(name), name)
+  } finally {
+    main.cli.run = realCli
+    restore()
+  }
+})
+
+test('the defaults file stands in for a polling setting never changed in the app, and a setting made there wins', async () => {
+  const worker = await mountWorker({ default: async (orca) => {
+    const poll = async (file: object) => {
+      const { pollCli, pollIntervalSeconds } = await main.readConfig(orca, file)
+      return [pollCli, pollIntervalSeconds]
+    }
+    assert.deepEqual(await poll({}), [false, 60])
+    assert.deepEqual(await poll({ pollCli: true, pollIntervalSeconds: 120 }), [true, 120])
+    assert.deepEqual(await poll({ pollIntervalSeconds: 1 }), [false, 30])
+    await orca.settings.set('pollCli', false)
+    assert.deepEqual(await poll({ pollCli: true, pollIntervalSeconds: 120 }), [false, 120])
+    await orca.settings.set('pollCli', true)
+    await orca.settings.set('pollIntervalSeconds', 300)
+    assert.deepEqual(await poll({ pollCli: false, pollIntervalSeconds: 120 }), [true, 300])
+  } }, { host: mockHost() })
+  await worker.deactivate()
+})
+
+test('a defaults file turns polling on at startup, is read again when a setting changes, and never on a poll', async () => {
+  const { restore } = captureFetch()
+  const cli = fakeCli(botOrca('/home/u/w1'))
+  const realCli = main.cli.run
+  const realSource = { ...main.defaultsSource }
+  main.cli.run = cli.run
+  const reads: string[] = []
+  let file = '{"pollCli": true}'
+  main.defaultsSource.folder = '/data/orca'
+  main.defaultsSource.readText = async (path) => {
+    reads.push(path)
+    return file
+  }
+  let api: any
+  const worker = await mountWorker(
+    { default: async (orca) => { api = orca; await main.default(orca) }, deactivate: main.deactivate },
+    { host: mockHost({ results: { 'workspace.list': botWorkspaces } }) }
+  )
+  try {
+    await settle()
+    assert.equal(cli.calls.length, 4, 'the file turned polling on')
+    assert.deepEqual(reads, ['/data/orca/otel-exporter.json'])
+    file = 'no longer JSON'
+    await api.settings.set('compression', 'gzip')
+    await settle()
+    assert.equal(reads.length, 2, 'read again when a setting changed')
+    assert.ok(worker.logs.some((line) => String(line).includes('polling the Orca CLI is off')))
+    assert.equal(worker.logs.filter((line) => String(line).includes('defaults file otel-exporter.json: is not valid JSON; ignored')).length, 1)
+    file = '{"pollCli": true}'
+    await api.settings.set('pollCli', false)
+    await settle()
+    assert.equal(cli.calls.length, 4, 'off in the app wins over the file')
+    await api.settings.set('pollCli', true)
+    await settle()
+    assert.equal(cli.calls.length, 8)
+    assert.equal(reads.length, 4)
+  } finally {
+    await worker.deactivate()
+    main.cli.run = realCli
+    Object.assign(main.defaultsSource, { readText: undefined }, realSource)
+    restore()
+  }
+})
+
+test('with polling on, a session in a workspace under a bot or in its home names the bot, and bots are counted', async () => {
+  const { sent, restore } = captureFetch()
+  const cli = fakeCli(botOrca('/home/u/w1'))
+  const realCli = main.cli.run
+  main.cli.run = cli.run
+  const host = mockHost({ settings: { pollCli: true, pollIntervalSeconds: 5 }, results: { 'workspace.list': botWorkspaces } })
+  const worker = await mountWorker(main, { host })
+  try {
+    await settle()
+    assert.deepEqual(cli.calls, ['worktree ps --limit 2000', 'bot list', 'automations list', 'automations runs --limit 100'])
+    for (const [id, pane, session] of [['p1::/home/u/w1', 'a', 's1'], ['folder:1', 'b', 's2']]) {
+      await worker.emit('agent.status.changed', { workspaceId: id, workspaceListId: id, paneKey: pane, sessionId: session, state: 'working', receivedAt: Date.now() - 2000 })
+      await worker.emit('agent.status.changed', { workspaceId: id, workspaceListId: id, paneKey: pane, sessionId: session, state: 'done', receivedAt: Date.now() - 1000 })
+    }
+    await worker.deactivate()
+    const sessions = lastPoints(sent, 'orca.agent.session.info')
+    assert.deepEqual(
+      sessions.map((s) => [s['session.id'], s['orca.workspace.kind'], s['orca.workspace'], s['orca.bot']]).sort(),
+      [['s1', 'worktree', 'w1', 'Scout'], ['s2', 'bot', 'scout', 'Scout']]
+    )
+    assert.deepEqual(lastPoints(sent, 'orca.agent.tasks').map((t) => t['orca.bot']), ['Scout', 'Scout'])
+    assert.deepEqual(lastPoints(sent, 'orca.bot.count').map((b) => b['orca.bot.state']).sort(), ['active', 'paused'])
+    const span = sent.find((s) => s.url.endsWith('/v1/traces'))?.body.resourceSpans[0].scopeSpans[0].spans[0]
+    assert.ok(span.attributes.some((a: any) => a.key === 'orca.bot' && a.value.stringValue === 'Scout'))
+    assert.equal(cli.calls.length, 4, 'the interval below the minimum of 30 seconds did not read again')
+  } finally {
+    main.cli.run = realCli
+    restore()
+  }
+})
+
+test('a CLI that cannot be run costs only the bot signals: the rest goes out, and the failures are counted', async () => {
+  const { sent, restore } = captureFetch()
+  const realCli = main.cli.run
+  main.cli.run = async () => {
+    throw new Error('spawn orca ENOENT')
+  }
+  const worker = await mountWorker(main, { host: mockHost({ settings: { pollCli: true }, results: { 'workspace.list': botWorkspaces } }) })
+  try {
+    await settle()
+    await worker.emit('agent.status.changed', { workspaceId: 'p1::/home/u/w1', workspaceListId: 'p1::/home/u/w1', paneKey: 'k', sessionId: 's1', state: 'working', receivedAt: Date.now() - 2000 })
+    await worker.deactivate()
+    assert.deepEqual(lastPoints(sent, 'orca.agent.session.info').map((s) => [s['session.id'], s['orca.bot']]), [['s1', undefined]])
+    assert.equal(lastPoints(sent, 'orca.exporter.cli.failures').filter((f) => f['orca.cli.failure'] === 'call').length, 4)
+    assert.equal(worker.logs.filter((line) => String(line).includes('reading `orca')).length, 4)
+  } finally {
+    main.cli.run = realCli
     restore()
   }
 })

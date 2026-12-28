@@ -29,6 +29,6 @@ Stability: names you can build dashboards and alerts on.
 
 - Exporting prompt text, terminal titles or output, or tool input and output. The plugin sends metadata only.
 - Telemetry from inside an agent: tool calls, tokens, cost, model requests. Each agent reports those through its own OpenTelemetry exporter, such as Claude Code's; this plugin covers what Orca knows and joins the two on `session.id` ([#20](https://github.com/flpdorea/orca-otel-exporter/issues/20) was dropped for this reason). See Scope in the README.
-- Events Orca's plugin API does not offer yet (bots, orchestration and automation runs, chats' tool calls): see Limits in [docs/signals.md](docs/signals.md#limits). They are added when Orca adds them.
+- Events Orca's plugin API does not offer yet (bots, orchestration and automation runs, chats' tool calls): see Limits in [docs/signals.md](docs/signals.md#limits). They are added when Orca adds them. Until then, bots and automation runs can be read by polling Orca's CLI, off by default: see [Bots and automations](docs/signals.md#bots-and-automations).
 
 Ideas outside this list are welcome as [feature requests](https://github.com/flpdorea/orca-otel-exporter/issues/new?template=feature.yml).

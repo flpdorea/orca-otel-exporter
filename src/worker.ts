@@ -4,9 +4,12 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { hostname, userInfo } from 'node:os'
 import { AgentNames } from './agents'
 import { Catalog, type WorkspaceRow } from './catalog'
+import { execCli, type RunCli } from './cli'
+import { DefaultsFile, type FileDefaults, type ReadText } from './defaults'
 import { Focus } from './focus'
 import { HEADERS_SECRET, parseHeaders } from './headers'
 import { Health, type Notice, type StatusView } from './health'
+import { Poller } from './polling'
 import { type NameMode, newSalt, parseGlobs, Privacy, SALT_KEY, SHARED_SALT_SECRET } from './privacy'
 import type { HeadersStatus, SaltStatus } from './protocol'
 import { type Attributes, Exporter, type Metric, parseAttributes, type SignalUrls, signalUrls } from './otlp'
@@ -30,18 +33,33 @@ export const DEFAULTS = {
   includeProjects: '',
   excludeProjects: '',
   projectNames: 'keep' as NameMode,
-  branchNames: 'keep' as NameMode
+  branchNames: 'keep' as NameMode,
+  pollCli: false,
+  pollIntervalSeconds: 60
 }
+
+/** How Orca's CLI is run; tests put their own in its place. */
+export const cli: { run: RunCli } = { run: execCli() }
+
+/** Where the defaults file is looked for and how it is read; tests put their own in its place. */
+export const defaultsSource: { folder: string | undefined; readText?: ReadText } = { folder: process.env.ORCA_USER_DATA_PATH }
 
 export type Config = typeof DEFAULTS
 
-export async function readConfig(orca: OrcaWorkerApi): Promise<Config> {
+/**
+ * The settings in use. `fileDefaults` (the defaults file) stands in for a polling setting the
+ * person never changed in Orca's Settings: `orca-plugin.json` gives those two no default, so
+ * Orca hands back no value for them until then, and a value set in the app always wins.
+ */
+export async function readConfig(orca: OrcaWorkerApi, fileDefaults: FileDefaults = {}): Promise<Config> {
   const values = await orca.settings.get()
   const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
   const flag = (value: unknown): boolean => (typeof value === 'boolean' ? value : true)
   const endpoint = text(values.endpoint) || DEFAULTS.endpoint
   const resourceAttributes = typeof values.resourceAttributes === 'string' ? values.resourceAttributes : DEFAULTS.resourceAttributes
   const interval = typeof values.intervalSeconds === 'number' ? values.intervalSeconds : DEFAULTS.intervalSeconds
+  const pollInterval =
+    typeof values.pollIntervalSeconds === 'number' ? values.pollIntervalSeconds : (fileDefaults.pollIntervalSeconds ?? DEFAULTS.pollIntervalSeconds)
   return {
     endpoint,
     logsEndpoint: text(values.logsEndpoint),
@@ -56,7 +74,10 @@ export async function readConfig(orca: OrcaWorkerApi): Promise<Config> {
     includeProjects: text(values.includeProjects),
     excludeProjects: text(values.excludeProjects),
     projectNames: mode(values.projectNames),
-    branchNames: mode(values.branchNames)
+    branchNames: mode(values.branchNames),
+    // Off unless turned on: polling starts Orca's CLI several times a cycle.
+    pollCli: typeof values.pollCli === 'boolean' ? values.pollCli : (fileDefaults.pollCli ?? DEFAULTS.pollCli),
+    pollIntervalSeconds: Math.min(3600, Math.max(30, Math.trunc(pollInterval)))
   }
 }
 
@@ -132,7 +153,12 @@ type State = {
   metrics: () => Metric[]
   /** Exports wait for secrets: the last send at deactivate is skipped too. */
   held: () => boolean
+  /** Ends the CLI polling, when it is on. */
+  stopPolling: () => void
 }
+
+/** A workspace created is read from the CLI this soon, so its agent's first signals name its bot. */
+const POLL_SOON_MS = 3000
 
 /** How often the workspace list is read again, besides on workspace events and unknown ids. */
 const CATALOG_REFRESH_MS = 60_000
@@ -195,7 +221,9 @@ async function storedHeaders(orca: OrcaWorkerApi): Promise<Record<string, string
 const STATUS_ITEM = 'health'
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  const config = await readConfig(orca)
+  // Read at startup and when a setting changes, never on a poll.
+  const defaultsFile = new DefaultsFile(defaultsSource.folder, (message) => orca.log(message), defaultsSource.readText)
+  const config = await readConfig(orca, await defaultsFile.read())
   const initialHeaders = await storedHeaders(orca)
   const health = new Health(targetOf(urlsFor(config)))
   // The status bar and notifications exist only in the desktop app: elsewhere the calls fail.
@@ -264,6 +292,66 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const interimSalt = newSalt()
   const hashing = (): boolean => config.projectNames === 'hash' || config.branchNames === 'hash'
   const saltPending = (): boolean => hashing() && (shared === null || (shared === '' && machineSalt === null))
+  // Opt-in: which bot each workspace is under, and the bots' automations, read from Orca's CLI.
+  let poller: Poller | null = null
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollSoonTimer: ReturnType<typeof setTimeout> | null = null
+  let skipLogged = false
+  /** Set at deactivate: nothing starts polling again afterwards. */
+  let ended = false
+  /** Reads the CLI now; `skipped` runs when the read before was still under way. */
+  const poll = (skipped: () => void): void => {
+    const current = poller
+    if (!current) return
+    void current
+      .poll(Date.now())
+      .then((ran) => {
+        if (!ran && poller === current) skipped()
+      })
+      .catch((error: unknown) => orca.log(`polling the Orca CLI failed: ${String(error)}`))
+  }
+  const pollOnTime = (): void =>
+    poll(() => {
+      if (skipLogged) return
+      skipLogged = true
+      orca.log('a read of the Orca CLI was still running when the next was due: that cycle was skipped')
+    })
+  // The read under way may already be past the workspaces: one more is tried after it.
+  const pollSoon = (): void => {
+    if (!poller || pollSoonTimer) return
+    pollSoonTimer = setTimeout(() => {
+      pollSoonTimer = null
+      poll(pollSoon)
+    }, POLL_SOON_MS)
+  }
+  const stopPolling = (): void => {
+    if (pollTimer) clearInterval(pollTimer)
+    if (pollSoonTimer) clearTimeout(pollSoonTimer)
+    pollTimer = null
+    pollSoonTimer = null
+    poller?.stop()
+    poller = null
+  }
+  let polled = ''
+  const applyPolling = (): void => {
+    if (ended) return
+    const key = config.pollCli ? String(config.pollIntervalSeconds) : ''
+    if (key === polled) return
+    polled = key
+    const running = poller
+    if (pollTimer) clearInterval(pollTimer)
+    pollTimer = null
+    if (!config.pollCli) {
+      stopPolling()
+      orca.log('polling the Orca CLI is off')
+      return
+    }
+    pollTimer = setInterval(pollOnTime, config.pollIntervalSeconds * 1000)
+    if (running) return
+    poller = new Poller(cli.run, catalog, (message) => orca.log(message))
+    orca.log(`polling the Orca CLI every ${config.pollIntervalSeconds} seconds`)
+    pollOnTime()
+  }
   let appliedPrivacy = ''
   const applyPrivacy = (): void => {
     const salt = saltPending() ? interimSalt : shared || machineSalt || interimSalt
@@ -275,6 +363,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (first) return
     // Series and records built so far carry names as they were: they must not go out now.
     tracker.restartCounters()
+    poller?.restartCounters()
     focus.restart()
     exporter.discardQueued()
     orca.log('privacy settings changed: counters start over, and queued logs and spans were discarded')
@@ -289,6 +378,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Without a heartbeat, a silent exporter looks the same as an idle Orca.
   const metrics = (): Metric[] => [
     ...tracker.metrics(Date.now()),
+    ...(poller?.metrics() ?? []),
     // Counted up to now, the last snapshot at deactivate included.
     (focus.tick(Date.now()), focus.metric()),
     metric(
@@ -375,6 +465,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const branch = info.branch ?? ('branch' in payload && config.branchNames === 'keep' ? payload.branch : null)
       const log = tracker.onWorkspace(kind, { ...info, kind: info.kind ?? payload.kind, branch }, Date.now())
       if (log) exporter.log(log)
+      if (kind === 'created') pollSoon()
       if (kind === 'removed') reap()
     }))
   }
@@ -440,13 +531,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   const timer = setInterval(() => void flush(), config.intervalSeconds * 1000)
-  state = { exporter, timer, metrics, held }
+  state = {
+    exporter,
+    timer,
+    metrics,
+    held,
+    stopPolling: () => {
+      ended = true
+      stopPolling()
+    }
+  }
 
   orca.settings.onDidChange(() => {
-    void readConfig(orca)
+    void defaultsFile
+      .read()
+      .then((fileDefaults) => readConfig(orca, fileDefaults))
       .then((next) => {
         Object.assign(config, { ...next, intervalSeconds: config.intervalSeconds })
         applyPrivacy()
+        applyPolling()
         const urls = urlsFor(next)
         exporter.configure(urls, resourceFor(next), next.compression === 'gzip')
         health.setTarget(targetOf(urls))
@@ -463,14 +566,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   draw()
   await catalog.refresh(true)
   lastCatalogRefresh = Date.now()
+  applyPolling()
   void flush()
 }
 
 export async function deactivate(): Promise<void> {
   if (!state) return
-  const { exporter, timer, metrics, held } = state
+  const { exporter, timer, metrics, held, stopPolling } = state
   state = null
   clearInterval(timer)
+  // The last snapshot still holds what the polling counted.
+  const last = metrics()
+  stopPolling()
   if (held()) return
-  await exporter.close(metrics)
+  await exporter.close(() => last)
 }

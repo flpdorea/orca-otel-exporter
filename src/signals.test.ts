@@ -2,6 +2,7 @@
 // lists, and the worker sends nothing the catalog does not list.
 import { readFileSync } from 'node:fs'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { botOrca, fakeCli, finishedRuns } from '../e2e/fake-cli'
 import type { WorkspaceInfo } from './catalog'
 import { EVENTS, INT_ATTRIBUTES, METRICS, RESOURCE, SPANS, VALUES } from './signals'
 import { keyValues } from './otlp'
@@ -129,7 +130,12 @@ test('the worker sends only the metrics, events, spans, attributes and values th
   }) as typeof fetch
   const now = Date.now()
   const row = { id: 'p1::/home/u/w1', kind: 'worktree', name: 'w1', project: 'fleet', projectId: 'p1', path: '/home/u/w1', branch: 'feat/x', hostId: 'local' }
+  // CLI polling on, over a made-up Orca whose bot Scout has the workspace under it.
+  const orca = botOrca(row.path)
+  const realCli = main.cli.run
+  main.cli.run = fakeCli(orca).run
   const host = mockHost({
+    settings: { pollCli: true },
     results: {
       'workspace.list': { workspaces: [{ ...row, status: { state: 'active', unread: false, terminalCount: 1, lastActivityAt: now } }], truncated: false },
       'agents.list': { agents: [{ terminalId: 't1', title: null, agent: 'claude', state: 'working', stateStartedAt: now, sessionId: 's1' }] }
@@ -138,6 +144,9 @@ test('the worker sends only the metrics, events, spans, attributes and values th
   const worker = await mountWorker(main, { host })
   try {
     const base = { workspaceId: row.id, workspaceListId: row.id, paneKey: 'k', terminalId: 't1', sessionId: 's1' }
+    // The first read is in; the runs that follow are new, and a created workspace reads again 3 seconds on.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    orca.runs = finishedRuns(Date.now())
     await worker.emit('workspace.created', { workspaceId: row.id, workspaceListId: row.id, kind: 'worktree', path: row.path, branch: row.branch })
     await worker.emit('workspace.changed', { context: { workspaceId: row.id, branch: row.branch, displayName: 'w1', terminals: [] } })
     await worker.emit('agent.status.changed', { ...base, state: 'working', receivedAt: now })
@@ -145,9 +154,10 @@ test('the worker sends only the metrics, events, spans, attributes and values th
     await worker.emit('agent.status.changed', { ...base, state: 'done', receivedAt: now + 2000, mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: now + 2000 } })
     await worker.emit('agent.status.changed', { ...base, state: 'working', receivedAt: now + 3000 })
     await worker.emit('workspace.removed', { workspaceId: row.id, workspaceListId: row.id, kind: 'worktree', path: row.path })
-    await new Promise((resolve) => setTimeout(resolve, 1100))
+    await new Promise((resolve) => setTimeout(resolve, 3300))
   } finally {
     await worker.deactivate()
+    main.cli.run = realCli
     globalThis.fetch = original
   }
 

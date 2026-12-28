@@ -27,6 +27,8 @@ export type WorkspaceInfo = {
   project: string | null
   branch: string | null
   kind: WorkspaceKind | null
+  /** The bot the workspace is under, its own for a bot's home; known only with CLI polling. */
+  bot?: string | null
   /** The project is filtered out: nothing about it is exported. */
   excluded?: boolean
   /** Orca never listed the workspace: nothing is known about it. */
@@ -50,6 +52,22 @@ const BOT_HOME = /[\\/]\.orca[\\/]bots[\\/][^\\/]+[\\/]?$/
 export function kindOf(row: Pick<WorkspaceRow, 'kind' | 'project' | 'path'>): WorkspaceKind {
   return row.kind === 'folder' && !row.project && BOT_HOME.test(row.path) ? 'bot' : row.kind
 }
+
+/** Which workspaces are under which bot, as the CLI poll read it. */
+export type BotPlaces = {
+  /** Each workspace's bot, by the workspace's folder. */
+  byPath: Map<string, string>
+  /** Each bot's home folder, by the bot's name. */
+  homes: Map<string, string>
+}
+
+/** A bot's name as signals carry it; `excluded` when its home is filtered out like a project. */
+export type BotLabel = { name: string | null; excluded: boolean }
+
+export const trimPath = (path: string): string => (path.length > 1 ? path.replace(/[\\/]+$/, '') : path)
+
+/** The last part of a folder's path. */
+const folderName = (path: string): string => trimPath(path).split(/[\\/]/).pop() ?? path
 
 /** Workspaces gone from the list are remembered this many at most, newest kept. */
 const MAX_DEPARTED = 2000
@@ -85,6 +103,7 @@ export class Catalog {
    */
   private departed = new Map<string, WorkspaceRow>()
   private privacy: Privacy = OPEN
+  private bots: BotPlaces | null = null
 
   constructor(
     private list: () => Promise<WorkspaceList>,
@@ -97,6 +116,43 @@ export class Catalog {
   setPrivacy(privacy: Privacy): void {
     this.privacy = privacy
     this.countKeys.clear()
+  }
+
+  /** The bots of workspaces, from the CLI poll; null when polling is off or has not answered. */
+  setBots(bots: BotPlaces | null): void {
+    // A workspace removed since keeps its bot, as it keeps its row: its agent's last signals
+    // (an abandoned task) still name the bot.
+    if (bots && this.bots) {
+      for (const row of this.departed.values()) {
+        const path = trimPath(row.path)
+        const bot = this.bots.byPath.get(path)
+        if (bot !== undefined && !bots.byPath.has(path)) bots.byPath.set(path, bot)
+      }
+    }
+    this.bots = bots
+  }
+
+  /** Whether any project filter is set: what cannot be matched against one stays out. */
+  filtered(): boolean {
+    return this.privacy.filters()
+  }
+
+  /**
+   * A bot's name under the privacy settings. A bot is its own project (its home is a folder
+   * outside any project), so its name is hidden as a project name is, and a filter that leaves
+   * its home out leaves the bot out, by the bot's name or by its home folder.
+   */
+  botLabel(name: string): BotLabel {
+    const home = this.bots?.homes.get(name) ?? null
+    // A bot whose home is not known cannot be matched against a filter: under any, it stays out.
+    if (home === null && this.privacy.filters()) return { name: null, excluded: true }
+    const allowed = this.privacy.allows(name, home) && (home === null || this.privacy.allows(folderName(home), home))
+    return allowed ? { name: this.privacy.project(name), excluded: false } : { name: null, excluded: true }
+  }
+
+  private botOf(row: WorkspaceRow): string | null {
+    const name = this.bots?.byPath.get(trimPath(row.path))
+    return name === undefined ? null : this.botLabel(name).name
   }
 
   /** `force` reads the list again even when a read already running started too early. */
@@ -181,7 +237,8 @@ export class Catalog {
       workspace: standsAlone ? this.privacy.project(row.name) : this.privacy.other(row.name),
       project: this.privacy.project(project),
       branch: this.privacy.other(row.branch),
-      kind: kindOf(row)
+      kind: kindOf(row),
+      bot: this.botOf(row)
     }
   }
 
